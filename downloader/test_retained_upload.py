@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
 from unittest.mock import Mock,patch
@@ -13,6 +12,9 @@ from drive_storage import Drive
 from runner import ArchiveError
 
 class RetainedUploadTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('drive_storage.public_url', side_effect=lambda url: url))
+
     def fixture(self,base,variant='full',mode='ok'):
         source=base/'source';source.mkdir();root=source/'Saved title';root.mkdir();audio=root/'audio_files';audio.mkdir()
         (audio/'01.mp3').write_bytes(b'synthetic already validated audio')
@@ -24,12 +26,17 @@ class RetainedUploadTests(unittest.TestCase):
         if mode!='missing_manifest':(root/'manifest.json').write_text(json.dumps({'cardId':'wrong' if mode=='manifest_id' else 'abc12','version':1,'files':files}))
         path=base/'saved.7z'
         with py7zr.SevenZipFile(path,'w') as archive:archive.writeall(root,root.name)
-        sha=hashlib.sha256(path.read_bytes()).hexdigest();name='MYO - Saved title'+('[DEMO]' if variant=='demo' else '')+'[abc12] (2025-01-02).7z'
-        metadata={'id':'saved-file-id','name':name,'parents':['folder-id'],'version':'7','size':str(path.stat().st_size),'capabilities':{'canDownload':True},'appProperties':{'toyoJob':'original-job','toyoSha256':sha}}
+        payload = path.read_bytes()
+        sha=hashlib.sha256(payload).hexdigest();name='MYO - Saved title'+('[DEMO]' if variant=='demo' else '')+'[abc12] (2025-01-02).7z'
+        metadata={'id':'saved-file-id','name':name,'parents':['folder-id'],'version':'7','size':str(len(payload)),
+                  'md5Checksum':hashlib.md5(payload).hexdigest(),'capabilities':{'canDownload':True},
+                  'appProperties':{'toyoJob':'original-job','toyoSha256':sha}}
         drive=Drive('private-token');drive.metadata=Mock(return_value=metadata)
-        def download(_id,target,**kwargs):
-            self.assertEqual(_id,'saved-file-id');self.assertEqual(kwargs,{'expected_version':'7','expected_sha256':metadata['appProperties']['toyoSha256']});shutil.copyfile(path,target);return metadata
-        drive.download=Mock(side_effect=download)
+        response = Mock(status_code=200, is_redirect=False, headers={})
+        response.iter_content.return_value = [payload[:100], payload[100:]]
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        drive.request = Mock(return_value=response)
         return drive,metadata,{'uploadedFile':'saved-file-id','uploadSha256':sha},path
 
     def test_retained_full_and_demo_archives_use_saved_metadata_without_any_upload(self):
@@ -55,7 +62,7 @@ class RetainedUploadTests(unittest.TestCase):
                 elif mode=='trashed':file['trashed']=True
                 else:file['capabilities']['canDownload']=False
                 with self.assertRaises(ArchiveError):drive.recover_uploaded(base,'folder-id','original-job','abc12',progress)
-                drive.download.assert_not_called()
+                drive.request.assert_not_called()
 
     def test_incomplete_checkpoint_does_not_guess_a_file_or_source(self):
         for progress in [{},{'uploadSession':'https://www.googleapis.com/upload/drive/session'},{'uploadedFile':'saved-file-id','uploadSha256':'invalid'}]:
@@ -89,12 +96,20 @@ class RetainedUploadTests(unittest.TestCase):
             drive.json.assert_not_called()
 
     def test_independent_bytes_and_size_must_match_the_original_checkpoint(self):
-        for mode in ['sha','size']:
+        for mode in ['sha', 'md5', 'size']:
             with self.subTest(mode=mode),tempfile.TemporaryDirectory() as tmp:
                 base=Path(tmp);drive,file,progress,path=self.fixture(base)
-                if mode=='sha':progress['uploadSha256']='0'*64;file['appProperties']['toyoSha256']='0'*64
-                else:file['size']=str(path.stat().st_size+1)
-                with self.assertRaises(ArchiveError):drive.recover_uploaded(base,'folder-id','original-job','abc12',progress)
+                if mode == 'sha':
+                    progress['uploadSha256'] = '0'*64
+                    file['appProperties']['toyoSha256'] = '0'*64
+                elif mode == 'md5':
+                    file['md5Checksum'] = '0'*32
+                else:
+                    file['size'] = str(path.stat().st_size + 1)
+                    drive.metadata.side_effect = [file, {**file, 'size': str(path.stat().st_size)}]
+                with self.assertRaises(ArchiveError) as error:
+                    drive.recover_uploaded(base,'folder-id','original-job','abc12',progress)
+                self.assertEqual(error.exception.code, 'verification_failed')
                 self.assertFalse(list(base.glob('retained-upload-*')))
 
     def test_manifest_and_saved_card_identity_and_track_count_are_verified(self):

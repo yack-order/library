@@ -25,13 +25,18 @@ class PodcastTests(unittest.TestCase):
             with self.assertRaises(ArchiveError):restore_previous({'previous':previous},Mock(),Path(tmp))
 
     def test_release_date_names_and_collisions(self):
-        rows=[{'id':'a'*64,'releaseDate':'2026-11-13','title':'Same / Title'},
-              {'id':'b'*64,'releaseDate':'2026-11-13','title':'Same / Title'},
-              {'id':'c'*64,'releaseDate':None,'title':'../unknown'}]
-        names=episode_filenames(rows)
-        self.assertTrue(names[0].startswith('2026-11-13 - '));self.assertIn('['+'a'*64+']',names[0])
-        self.assertNotEqual(names[0],names[1]);self.assertTrue(names[2].startswith('Unknown date - '))
-        self.assertTrue(all('/' not in name and '\\' not in name for name in names))
+        rows = [
+            {'id': 'a'*64, 'releaseDate': '2026-11-13', 'title': 'Stra/ße'},
+            {'id': 'b'*64, 'releaseDate': '2026-11-14', 'title': 'STRASSE'},
+            {'id': 'c'*64, 'releaseDate': '2026-11-13', 'title': 'STRASSE'},
+            {'id': 'd'*64, 'releaseDate': 'invalid', 'title': '../unknown'},
+        ]
+        self.assertEqual(episode_filenames(rows), [
+            f'2026-11-13 - Straße [{rows[0]["id"]}]',
+            '2026-11-14 - STRASSE',
+            f'2026-11-13 - STRASSE [{rows[2]["id"]}]',
+            'Unknown date - ..unknown',
+        ])
 
     def test_builder_dates_files_and_preserves_retained_bytes(self):
         with tempfile.TemporaryDirectory() as temp:
