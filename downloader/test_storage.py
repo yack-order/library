@@ -287,20 +287,53 @@ class DeliveryTests(unittest.TestCase):
 
     def test_upload_readback_verifies_known_sha_across_metadata_revision(self):
         payload=b'preserved archive';sha=hashlib.sha256(payload).hexdigest()
+        md5 = hashlib.md5(payload).hexdigest()
         metadata={'version':'2','size':str(len(payload)),'sha256Checksum':sha,'capabilities':{'canDownload':True}}
-        for body,error in [(payload,None),(b'X'*len(payload),'verification_failed')]:
-            with self.subTest(body=body),tempfile.TemporaryDirectory() as tmp:
-                drive=Drive('private-token');drive.metadata=Mock(return_value=metadata)
-                response=Mock(status_code=200,is_redirect=False,headers={});response.iter_content.return_value=[body]
+        corrupt = b'X'*len(payload)
+        cases = [
+            ('verified', payload, md5, None),
+            ('no provider md5', payload, None, None),
+            ('bad provider md5', payload, '0'*32, 'verification_failed'),
+            ('bad sha256 with matching md5', corrupt, hashlib.md5(corrupt).hexdigest(), 'verification_failed'),
+            ('truncated body', payload[:-1], md5, 'verification_failed'),
+        ]
+        for label, body, provider_md5, error in cases:
+            with self.subTest(label=label),tempfile.TemporaryDirectory() as tmp:
+                restored = Path(tmp)/'drive-readback.7z'
+                drive=Drive('private-token');drive.metadata=Mock(return_value={**metadata,'md5Checksum':provider_md5})
+                response=Mock(status_code=200,is_redirect=False,headers={});response.iter_content.return_value=[body[:4], body[4:]]
                 response.__enter__=Mock(return_value=response);response.__exit__=Mock(return_value=False)
-                with patch.object(drive,'request',return_value=response),patch('drive_storage.public_url',side_effect=lambda url:url):
+                with patch.object(drive,'request',return_value=response),patch('drive_storage.public_url',side_effect=lambda url:url),patch('builtins.open', wraps=open) as opened:
                     if error:
                         with self.assertRaises(ArchiveError) as caught:drive.readback({'id':'file','version':'1','name':'archive.7z'},Path(tmp),'abc12','full',{},sha)
                         self.assertEqual(caught.exception.code,error)
                     else:
                         result=drive.readback({'id':'file','version':'1','name':'archive.7z'},Path(tmp),'abc12','full',{},sha)
                         self.assertEqual(result['verifiedSha256'],sha);self.assertEqual(result['driveVersion'],'2')
-                    self.assertFalse((Path(tmp)/'drive-readback.7z').exists())
+                        self.assertEqual((result['sha256'], result['md5'], result['bytes']), (sha, md5, len(payload)))
+                        self.assertEqual([call.args for call in opened.call_args_list if call.args == (restored, 'rb')], [(restored, 'rb')])
+                    self.assertFalse(restored.exists())
+
+    def test_range_probe_reads_one_byte_without_checksum_scan(self):
+        metadata = {'version': '2', 'size': '20', 'md5Checksum': '0'*32, 'capabilities': {'canDownload': True}}
+        drive = Drive('private-token')
+        drive.metadata = Mock(return_value=metadata)
+        response = Mock(status_code=206, is_redirect=False, headers={})
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+
+        def chunks():
+            yield b''
+            yield b'payload'
+            self.fail('Range probe read beyond the first available chunk')
+
+        response.iter_content.return_value = chunks()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(drive, 'request', return_value=response) as request, patch('drive_storage.public_url', side_effect=lambda url: url), patch('drive_storage._file_checksums') as checksums:
+            path = Path(tmp)/'probe.7z'
+            self.assertIs(drive.download('file', path, expected_version='2', probe=True), metadata)
+            self.assertEqual(path.read_bytes(), b'p')
+        self.assertEqual(request.call_args.kwargs['headers']['Range'], 'bytes=0-0')
+        checksums.assert_not_called()
 
     def test_preserved_copy_checks_never_request_drive_or_upload(self):
         for presence in ['present','missing','unknown']:

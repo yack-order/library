@@ -39,16 +39,21 @@ class WebsiteArchiveTests(unittest.TestCase):
             self.assertIn(LICENSE,(folder/'ATTRIBUTION.txt').read_text())
             self.assertGreater(metadata['content']['chapters'][0]['tracks'][0]['durationSeconds'],0)
             from drive_storage import Drive
-            sha=hashlib.sha256(archive.read_bytes()).hexdigest()
-            receipt={'id':'saved-file-id','name':archive.name,'parents':['folder-id'],'version':'1','size':str(archive.stat().st_size),'capabilities':{'canDownload':True},'appProperties':{'toyoJob':'original-job','toyoSha256':sha}}
+            payload = archive.read_bytes()
+            sha = hashlib.sha256(payload).hexdigest()
+            receipt={'id':'saved-file-id','name':archive.name,'parents':['folder-id'],'version':'1','size':str(len(payload)),'capabilities':{'canDownload':True},'appProperties':{'toyoJob':'original-job','toyoSha256':sha}}
             drive=Drive('private-token');drive.metadata=Mock(return_value=receipt)
-            def restore(_id,target,**_kwargs):
-                shutil.copyfile(archive,target);return receipt
-            drive.download=Mock(side_effect=restore)
-            with patch('drive_storage.requests.post') as post,patch('drive_storage.requests.put') as put:
+            response = Mock(status_code=200, is_redirect=False, headers={})
+            response.iter_content.return_value = [payload]
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            with patch.object(drive, 'request', return_value=response) as request, patch('drive_storage.public_url', side_effect=lambda url: url), patch('drive_storage.requests.post') as post, patch('drive_storage.requests.put') as put:
                 recovered=drive.recover_uploaded(root,'folder-id','original-job','sooperbooks:Book1',{'uploadedFile':'saved-file-id','uploadSha256':sha})
             self.assertEqual(recovered['cardId'],'sooperbooks:Book1');self.assertEqual(recovered['index']['tracks'],2)
-            drive.download.assert_called_once_with('saved-file-id',drive.download.call_args.args[1],expected_version='1',expected_sha256=sha)
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[0], 'get')
+            self.assertIn('/files/saved-file-id?', request.call_args.args[1])
+            self.assertEqual(recovered['verifiedSha256'], sha)
             post.assert_not_called();put.assert_not_called()
             path=next((folder/'audio_files').iterdir());path.write_bytes(b'changed')
             from archive_inspector import verify_manifest

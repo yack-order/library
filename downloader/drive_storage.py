@@ -14,6 +14,20 @@ MAX_ARCHIVE = 20 * 1024**3
 CHUNK = 8 * 1024**2  # A multiple of Google's 256 KiB resumable chunk unit.
 
 
+def _file_checksums(path, *, sha256, md5):
+    hashes = {}
+    if sha256:
+        hashes['sha256'] = hashlib.sha256()
+    if md5:
+        hashes['md5'] = hashlib.md5()
+    if hashes:
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1024**2), b''):
+                for hasher in hashes.values():
+                    hasher.update(chunk)
+    return {algorithm: hasher.hexdigest() for algorithm, hasher in hashes.items()}
+
+
 class Drive:
     def __init__(self, token, checkpoint=None, refresh=None):
         if not token:
@@ -79,6 +93,12 @@ class Drive:
                          fields='id,name,parents,version,size,md5Checksum,sha256Checksum,trashed,capabilities(canDownload),appProperties')
 
     def download(self, file_id, path, *, maximum=MAX_ARCHIVE, expected_version=None, probe=False, allow_trashed=False, expected_sha256=None):
+        metadata, _ = self._download(file_id, path, maximum=maximum, expected_version=expected_version,
+                                     probe=probe, allow_trashed=allow_trashed, expected_sha256=expected_sha256)
+        return metadata
+
+    def _download(self, file_id, path, *, maximum=MAX_ARCHIVE, expected_version=None, probe=False,
+                  allow_trashed=False, expected_sha256=None, receipt_checksums=False):
         metadata = self.metadata(file_id)
         if (metadata.get('trashed') and not allow_trashed) or not metadata.get('capabilities', {}).get('canDownload'):
             raise ArchiveError('source_unavailable')
@@ -111,20 +131,23 @@ class Drive:
                     with open(path, 'wb') as handle:
                         for chunk in response.iter_content(65536):
                             if probe:
-                                if chunk: handle.write(chunk[:1]); return metadata
+                                if chunk:
+                                    handle.write(chunk[:1])
+                                    return metadata, {}
                             size += len(chunk)
                             if size > maximum or time.monotonic()-started > 1200:
                                 raise ArchiveError('resource_limit')
                             handle.write(chunk)
                     if not size or size != int(metadata['size']):
                         raise ArchiveError('verification_failed')
-                    if metadata.get('md5Checksum'):
-                        with open(path, 'rb') as handle:
-                            if hashlib.file_digest(handle, 'md5').hexdigest() != metadata['md5Checksum']:
-                                raise ArchiveError('verification_failed')
-                    if expected_sha256 and digest(path) != expected_sha256:
+                    provider_md5 = metadata.get('md5Checksum')
+                    checksums = _file_checksums(path, sha256=receipt_checksums or expected_sha256,
+                                                md5=receipt_checksums or provider_md5)
+                    if provider_md5 and checksums['md5'] != provider_md5:
                         raise ArchiveError('verification_failed')
-                    return metadata
+                    if expected_sha256 and checksums['sha256'] != expected_sha256:
+                        raise ArchiveError('verification_failed')
+                    return metadata, checksums
             raise ArchiveError('drive_failed')
         except ArchiveError:
             Path(path).unlink(missing_ok=True); raise
@@ -268,8 +291,10 @@ class Drive:
             raise ArchiveError('verification_failed')
         with tempfile.TemporaryDirectory(prefix='retained-upload-',dir=work) as temporary:
             archive=Path(temporary)/'retained.7z'
-            latest=self.download(file['id'],archive,expected_version=str(file['version']),expected_sha256=sha)
-            if digest(archive)!=sha or archive.stat().st_size!=int(file.get('size',0)):
+            latest, checksums = self._download(file['id'], archive, expected_version=str(file['version']),
+                                               expected_sha256=sha, receipt_checksums=True)
+            size = archive.stat().st_size
+            if size != int(file.get('size', 0)):
                 raise ArchiveError('verification_failed')
             expanded=Path(temporary)/'verified';expanded.mkdir()
             verify_generated_archive(archive,expanded)
@@ -285,20 +310,19 @@ class Drive:
             audio=root/'audio_files'
             if not 1<=len(tracks)<=2000 or not audio.is_dir() or len([p for p in audio.rglob('*') if p.is_file()])!=len(tracks):
                 raise ArchiveError('verification_failed')
-            with archive.open('rb') as handle:md5=hashlib.file_digest(handle,'md5').hexdigest()
             return {'cardId':card_id,'variant':'demo' if '[DEMO]' in filename else 'full',
-                    'filename':filename,'bytes':archive.stat().st_size,'sha256':sha,'md5':md5,
+                    'filename':filename,'bytes':size,'sha256':checksums['sha256'],'md5':checksums['md5'],
                     'driveFileId':file['id'],'driveVersion':str(latest['version']),'verifiedSha256':sha,
                     'index':{'title':str(card.get('title','Untitled'))[:240],'tracks':len(tracks)}}
 
     def readback(self,file,work,card_id,variant,index,expected_sha):
         restored=Path(work)/'drive-readback.7z'
         try:
-            latest=self.download(file['id'],restored,expected_version=str(file['version']),expected_sha256=expected_sha)
-            sha=digest(restored)
-            if not expected_sha or sha!=expected_sha:raise ArchiveError('verification_failed')
-            with open(restored,'rb') as handle:md5=hashlib.file_digest(handle,'md5').hexdigest()
+            latest, checksums = self._download(file['id'], restored, expected_version=str(file['version']),
+                                               expected_sha256=expected_sha, receipt_checksums=True)
+            if not expected_sha:raise ArchiveError('verification_failed')
+            sha = checksums['sha256']
             return {'cardId':card_id,'variant':variant,'filename':file['name'],'bytes':restored.stat().st_size,
-                    'sha256':sha,'md5':md5,'driveFileId':file['id'],'driveVersion':str(latest['version']),
+                    'sha256':sha,'md5':checksums['md5'],'driveFileId':file['id'],'driveVersion':str(latest['version']),
                     'verifiedSha256':sha,'index':index}
         finally:restored.unlink(missing_ok=True)

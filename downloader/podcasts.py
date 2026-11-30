@@ -1,4 +1,5 @@
 """Reuse verified podcast audio; source URL rotation never replaces a retained episode."""
+from collections import Counter
 from datetime import date
 import hashlib
 import json
@@ -16,7 +17,7 @@ def episode_filenames(episodes):
             if not isinstance(day,str) or date.fromisoformat(day).isoformat()!=day:raise ValueError()
         except (ValueError,TypeError):day='Unknown date'
         stems.append(safe_filename(f"{day} - {episode.get('title') or 'Untitled episode'}",limit=140))
-    counts={stem.casefold():sum(s.casefold()==stem.casefold() for s in stems) for stem in stems}
+    counts=Counter(stem.casefold() for stem in stems)
     return [f'{stem} [{episode["id"]}]' if counts[stem.casefold()]>1 else stem for stem,episode in zip(stems,episodes)]
 
 
