@@ -244,6 +244,7 @@ def capture_space_media(source, work):
         raise ArchiveError('media_live_unsupported')
     captures = {}
     hashes = {}
+    captured_bytes = 0
     audio = 0
     image = 0
     for pointer, reference in visual_references(raw):
@@ -260,7 +261,8 @@ def capture_space_media(source, work):
         hashes[key] = digest(path)
         captures[key] = (path, url, None)
         image += 1
-        if sum(v[0].stat().st_size for v in captures.values()) > MAX_BUILD_EXPANDED:
+        captured_bytes += path.stat().st_size
+        if captured_bytes > MAX_BUILD_EXPANDED:
             raise ArchiveError('resource_limit')
     for chapter in raw.get('content', {}).get('chapters', []):
         for track in chapter.get('tracks', []):
@@ -278,7 +280,8 @@ def capture_space_media(source, work):
             hashes[key] = digest(path)
             captures[key] = (path, track['trackUrl'], mime)
             audio += 1
-            if sum(v[0].stat().st_size for v in captures.values()) > MAX_BUILD_EXPANDED:
+            captured_bytes += path.stat().st_size
+            if captured_bytes > MAX_BUILD_EXPANDED:
                 raise ArchiveError('media_failed')
     if not audio:
         raise ArchiveError('media_failed')
@@ -330,6 +333,7 @@ def build_archive(source, work, captures=None):
     mapping = new_map(playlist_name)
     positions = list(track_positions(card))
     saved_visuals = {}
+    image_bytes = 0
     cover = None
     cover_url = ((raw.get('metadata') or {}).get('cover') or {}).get('imageL')
     for pointer, reference in visual_references(raw):
@@ -345,20 +349,25 @@ def build_archive(source, work, captures=None):
             cached = next((v[0] for k,v in (captures or {}).items() if k.startswith('image:') and v[1] == url), None)
             stem = images / ('cover' if url == cover_url else f'visual-{len(saved_visuals):04d}')
             with archive_resource('cover' if is_cover else 'icon'):
-                saved_visuals[url] = normalized_image(url, stem, cached)
-                if sum(p.stat().st_size for p in images.iterdir()) > MAX_BUILD_EXPANDED:
+                image_path, mime = normalized_image(url, stem, cached)
+                saved_visuals[url] = image_path, mime
+                image_bytes += image_path.stat().st_size
+                if image_bytes > MAX_BUILD_EXPANDED:
                     raise ArchiveError('resource_limit')
         image_path, mime = saved_visuals[url]
         mapping['visuals'].append({'pointer': pointer, 'status': 'verified',
                                   'mimeType': mime, **file_entry(folder, image_path)})
         if is_cover:
             cover = cover_png(image_path)
-    (folder / playlist_name).write_text(json.dumps(card, indent=2), encoding='utf-8')
+    playlist_path = folder / playlist_name
+    playlist_path.write_text(json.dumps(card, indent=2), encoding='utf-8')
     details = {'Title': card.get('title'), 'Author': author, 'CardID': card_id,
                'Description': metadata.get('description'), 'Category': metadata.get('category'),
                'Languages': metadata.get('languages'), 'Version': card.get('content', {}).get('version'),
                'CreatedAt': card.get('createdAt'), 'UpdatedAt': card.get('updatedAt')}
-    (folder / 'card.txt').write_text('\n'.join(f'{k}:: {redact_text(v)}' for k,v in details.items() if v is not None)+'\n', encoding='utf-8')
+    card_text = folder / 'card.txt'
+    card_text.write_text('\n'.join(f'{k}:: {redact_text(v)}' for k,v in details.items() if v is not None)+'\n', encoding='utf-8')
+    output_bytes = image_bytes + playlist_path.stat().st_size + card_text.stat().st_size
     lines = []; padding = len(str(len(tracks)))
     podcast_episodes=source.get('podcast',{}).get('episodes')
     podcast_inventory=[]
@@ -383,20 +392,28 @@ def build_archive(source, work, captures=None):
             else:
                 mime = stream_file(private['trackUrl'], temporary, maximum=MAX_BUILD_FILE, allowed=set(formats))
             audio = audio_dir / (podcast_names[number-1] if podcast_episodes is not None else safe_filename(f'{prefix} - {track_title}', limit=160))
-            audio = audio.with_name(audio.name + formats[mime]); temporary.rename(audio)
+            audio = audio.with_name(audio.name + formats[mime])
+            # Count the bytes on disk if a podcast filename replaces an earlier track.
+            try:
+                replaced_bytes = audio.stat().st_size
+            except FileNotFoundError:
+                replaced_bytes = 0
+            temporary.rename(audio)
             if not (podcast_episodes and podcast_episodes[number-1].get('retained')):
                 strip_source_tags(audio)
                 tag_audio(audio, track_title, author, str(card.get('title',title)), category, number, len(tracks), cover)
+            track_bytes = audio.stat().st_size
             if podcast_episodes is not None:
                 episode=podcast_episodes[number-1]
-                podcast_inventory.append({'id':episode['id'],'title':track_title,'releasedAt':episode.get('releasedAt'),'releaseDate':episode.get('releaseDate'),'memberPath':str(audio.relative_to(folder)),'sha256':digest(audio),'bytes':audio.stat().st_size})
-            if audio.stat().st_size > MAX_BUILD_FILE:
+                podcast_inventory.append({'id':episode['id'],'title':track_title,'releasedAt':episode.get('releasedAt'),'releaseDate':episode.get('releaseDate'),'memberPath':str(audio.relative_to(folder)),'sha256':digest(audio),'bytes':track_bytes})
+            if track_bytes > MAX_BUILD_FILE:
                 raise ArchiveError('resource_limit')
         mapping['audio'].append({**positions[number-1], 'status': 'verified', **file_entry(folder, audio)})
         lines.append('\n'.join(f'{k}:: {redact_text(v)}' for k,v in {
             'TrackNumber':prefix,'Title':track_title,'Duration':track.get('duration'),
             'FileSize':track.get('fileSize'),'Channels':track.get('channels'),'Type':track.get('type')}.items() if v is not None))
-        if sum(p.stat().st_size for p in folder.rglob('*') if p.is_file()) > MAX_BUILD_EXPANDED:
+        output_bytes += track_bytes - replaced_bytes
+        if output_bytes > MAX_BUILD_EXPANDED:
             raise ArchiveError('media_failed')
     (folder / 'tracks.txt').write_text('\n\n'.join(lines)+'\n', encoding='utf-8')
     if source.get('supplementFolder'):

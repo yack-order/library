@@ -15,6 +15,82 @@ from mutagen.id3 import ID3
 import runner
 
 class ArchiveTests(unittest.TestCase):
+    def test_capture_budget_counts_each_image_and_track_once(self):
+        raw = {
+            'title': 'Example',
+            'metadata': {'cover': {'imageL': 'https://media.test/cover'}, 'icon': 'https://media.test/icon'},
+            'content': {'chapters': [{'tracks': [{'trackUrl': 'https://media.test/audio'}]}]},
+        }
+
+        def download(url, path, **kwargs):
+            path.write_bytes(b'123')
+            return 'audio/mpeg'
+
+        for maximum, error, requests in [(5, 'resource_limit', 2), (8, 'media_failed', 3), (9, None, 3)]:
+            with (
+                self.subTest(maximum=maximum), tempfile.TemporaryDirectory() as temporary,
+                patch.object(runner, 'MAX_BUILD_EXPANDED', maximum),
+                patch.object(runner, 'stream_file', side_effect=download) as stream,
+            ):
+                if error:
+                    with self.assertRaises(runner.ArchiveError) as caught:
+                        runner.capture_space_media({'card': raw}, Path(temporary))
+                    self.assertEqual(caught.exception.code, error)
+                else:
+                    captures, hashes = runner.capture_space_media({'card': raw}, Path(temporary))
+                    self.assertEqual(set(captures), {'image:0', 'image:1', 'audio:0'})
+                    self.assertEqual(set(hashes), set(captures))
+                self.assertEqual(stream.call_count, requests)
+
+    def test_build_budget_uses_final_tagged_sizes_and_counts_replacements(self):
+        titles = ['Episode', 'Episode', 'Episode [' + 'a'*64 + ']']
+        raw = {'cardId': 'abc12', 'title': 'Café', 'content': {'chapters': [{'tracks': [
+            {'title': title, 'trackUrl': 'https://media.test/audio'} for title in titles
+        ]}]}}
+        public = copy.deepcopy(raw)
+        for track in public['content']['chapters'][0]['tracks']:
+            del track['trackUrl']
+        source = {'card': raw, 'publicCard': public}
+        podcast = {'volume': 1, 'episodes': [
+            {'id': initial*64, 'releaseDate': '2026-11-13', 'title': title}
+            for initial, title in zip('abc', titles)
+        ]}
+
+        def download(url, path, **kwargs):
+            path.write_bytes(b'x')
+            return 'audio/mpeg'
+
+        def tag(path, *args):
+            path.write_bytes(b'a' * 64)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(runner, 'stream_file', side_effect=download) as stream,
+            patch.object(runner, 'strip_source_tags'), patch.object(runner, 'tag_audio', side_effect=tag),
+            patch.object(runner, 'create_verified_archive', return_value='archive.7z') as pack,
+        ):
+            root = Path(temporary)
+            baseline = root / 'baseline'
+            baseline.mkdir()
+            runner.build_archive(source, baseline)
+            folder = baseline / 'Café'
+            metadata_bytes = sum((folder / name).stat().st_size for name in ['playlist.json', 'card.txt'])
+            pack.reset_mock()
+
+            for name, maximum, build_source, error, requests in [
+                ('growth', metadata_bytes + 63, source, 'media_failed', 1),
+                ('collision', metadata_bytes + 128, {**source, 'podcast': podcast}, 'verification_failed', 3),
+            ]:
+                with self.subTest(name=name), patch.object(runner, 'MAX_BUILD_EXPANDED', maximum):
+                    work = root / name
+                    work.mkdir()
+                    stream.reset_mock()
+                    with self.assertRaises(runner.ArchiveError) as caught:
+                        runner.build_archive(build_source, work)
+                    self.assertEqual(caught.exception.code, error)
+                    self.assertEqual(stream.call_count, requests)
+                    pack.assert_not_called()
+
     def test_generated_tree_budget_includes_the_final_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);sample=root/'sample.mp3'
