@@ -1,12 +1,15 @@
 """Expired resumable sessions: offline provider fixtures, no real uploads."""
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 from pathlib import Path
+import socket
 import tempfile
+from threading import Thread
 import unittest
 import requests
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from drive_storage import Drive
 from runner import ArchiveError
 
@@ -16,6 +19,45 @@ def response(status,body=None,headers=None):
     value.json.return_value=body or {}
     value.__enter__=Mock(return_value=value);value.__exit__=Mock(return_value=False)
     return value
+
+
+@contextlib.contextmanager
+def upload_provider(responses):
+    records = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers['Content-Length']))
+            index = len(records)
+            records.append((self.client_address, self.headers['Content-Range'], data,
+                            self.headers.get('Authorization'), self.headers.get('Cookie')))
+            if index >= len(responses) or responses[index] is None:
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            status, acknowledged = responses[index]
+            body = b'{"id":"completed-file"}' if status == 200 else b''
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Set-Cookie', 'fixture=cookie; Path=/')
+            if acknowledged:
+                self.send_header('Range', acknowledged)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}/upload', records
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class ExpiredSessionTests(unittest.TestCase):
@@ -93,6 +135,51 @@ class ExpiredSessionTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.drive.request.call_args_list],['put','put'])
         self.assertEqual(self.drive.request.call_args_list[-1].kwargs['data'],b'ive bytes')
         self.assertEqual(self.drive.request.call_args_list[-1].kwargs['headers']['Content-Range'],'bytes 4-12/13')
+
+    def test_upload_probe_and_chunks_reuse_one_connection_without_cookies(self):
+        responses = [(308, None), (401, None), (308, 'bytes=0-3'), (308, 'bytes=0-7'),
+                     (308, 'bytes=0-11'), (200, None)]
+        self.drive.json = Mock(return_value={'files': []})
+        self.drive.refresh = Mock(return_value='new-token')
+        transport = requests.Session()
+        with (
+            upload_provider(responses) as (url, records),
+            patch.object(self.drive, 'session_url', return_value=url),
+            patch('drive_storage.CHUNK', 4),
+            patch('drive_storage.requests.Session', return_value=transport),
+            patch.object(transport, 'close', wraps=transport.close) as close,
+        ):
+            self.assertEqual(self.upload(), {'verified': True})
+            close.assert_called_once()
+        self.drive.refresh.assert_called_once()
+        self.assertEqual(len({peer for peer, *_ in records}), 1)
+        self.assertEqual([(byte_range, data, token, cookie) for _, byte_range, data, token, cookie in records], [
+            ('bytes */13', b'', 'Bearer private-token', None),
+            ('bytes 0-3/13', b'arch', 'Bearer private-token', None),
+            ('bytes 0-3/13', b'arch', 'Bearer new-token', None),
+            ('bytes 4-7/13', b'ive ', 'Bearer new-token', None),
+            ('bytes 8-11/13', b'byte', 'Bearer new-token', None),
+            ('bytes 12-12/13', b's', 'Bearer new-token', None),
+        ])
+
+    def test_connection_close_after_chunk_does_not_replay_upload(self):
+        self.drive.json = Mock(return_value={'files': []})
+        transport = requests.Session()
+        with (
+            upload_provider([(308, None), None]) as (url, records),
+            patch.object(self.drive, 'session_url', return_value=url),
+            patch('drive_storage.CHUNK', 4),
+            patch('drive_storage.requests.Session', return_value=transport),
+            patch.object(transport, 'close', wraps=transport.close) as close,
+        ):
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                self.upload()
+            close.assert_called_once()
+        self.assertEqual([(byte_range, data) for _, byte_range, data, *_ in records], [
+            ('bytes */13', b''), ('bytes 0-3/13', b'arch'),
+        ])
+        self.drive.checkpoint.assert_called_once()
+        self.drive.readback.assert_not_called()
 
     def test_capacity_failure_stops_before_creating_replacement(self):
         self.drive.json=Mock(side_effect=[{'files':[]},{'files':[]},{'storageQuota':{'limit':'100','usage':'100'}}]);self.drive.request=Mock(return_value=response(404))

@@ -36,14 +36,18 @@ class Drive:
         self.checkpoint = checkpoint or (lambda data: None)
         self.refresh=refresh
 
-    def request(self,method,url,**kwargs):
+    def request(self, method, url, *, transport=None, **kwargs):
         headers=dict(kwargs.pop('headers',{}))
         parsed=urlsplit(url)
         operation=('upload_status' if headers.get('Content-Length')=='0' else 'upload_chunk') if method=='put' else 'upload_start' if method=='post' else 'download' if 'alt=media' in parsed.query else 'lookup' if parsed.path.rstrip('/')=='/drive/v3/files' else 'metadata'
+        send = getattr(requests if transport is None else transport, method)
         for attempt in range(2):
             headers['Authorization']='Bearer '+self.token
+            if transport is not None:
+                # Reuse the connection without carrying cookies across requests.
+                transport.cookies.clear()
             try:
-                response=getattr(requests,method)(url,headers=headers,**kwargs)
+                response = send(url, headers=headers, **kwargs)
             except requests.exceptions.RequestException as error:
                 kind='timeout' if isinstance(error,requests.exceptions.Timeout) else 'connection' if isinstance(error,requests.exceptions.ConnectionError) else 'request'
                 print(json.dumps({'event':'archive.drive_failure','operation':operation,'kind':kind}))
@@ -185,55 +189,57 @@ class Drive:
             expected_sha=file['appProperties'].get('toyoSha256')
             self.checkpoint({'uploadedFile':file['id'],'uploadCardId':card_id,'uploadSha256':expected_sha,'uploadBytes':size,'uploadFolder':folder})
             return self.readback(file, path.parent, card_id, variant, index, expected_sha)
-        headers={'Authorization':'Bearer '+self.token}
-        session=resume.get('uploadSession') if resume.get('uploadSha256')==sha else None
-        saved_session=bool(session)
-        offset=0
-        for probe in range(2):
-            if not session:session=self.start_upload(path,folder,job_id,sha,size)
-            session=self.session_url(session)
-            with self.request('put',session,headers={**headers,'Content-Length':'0','Content-Range':'bytes */'+str(size)},data=b'',timeout=(10,30),allow_redirects=False) as response:
-                if response.status_code in (200,201):
-                    file_id=response.json()['id'];self.checkpoint({'uploadedFile':file_id,'uploadCardId':card_id,'uploadSha256':sha,'uploadBytes':size,'uploadFolder':folder})
-                    return self.readback(self.metadata(file_id),path.parent,card_id,variant,index,sha)
-                if response.status_code==404 and saved_session and probe==0:
-                    # Google expires resumable sessions. Recheck the exact original
-                    # write before replacing one; unknown/ambiguous outcomes stop.
-                    query="'%s' in parents and trashed=false and appProperties has { key='toyoJob' and value='%s' } and appProperties has { key='toyoSha256' and value='%s' }" % (folder,job_id,sha)
-                    found=self.json('files',q=query,pageSize=2,fields='files(id),nextPageToken',supportsAllDrives='true',includeItemsFromAllDrives='true')
-                    files=found.get('files',[])
-                    if len(files)>1 or found.get('nextPageToken'):raise ArchiveError('verification_failed')
-                    if files:
-                        file=self.metadata(files[0]['id']);properties=file.get('appProperties',{})
-                        if (folder not in file.get('parents',[]) or properties.get('toyoJob')!=job_id
-                                or properties.get('toyoSha256')!=sha or int(file.get('size',0))!=size
-                                or file.get('trashed') or file.get('capabilities',{}).get('canDownload') is not True):
-                            raise ArchiveError('verification_failed')
-                        self.checkpoint({'uploadedFile':file['id'],'uploadCardId':card_id,'uploadSha256':sha,'uploadBytes':size,'uploadFolder':folder})
-                        return self.readback(file,path.parent,card_id,variant,index,sha)
-                    print(json.dumps({'event':'archive.drive_session_expired','completed_matches':0,'replacement_limit':1}))
-                    session=None
-                    continue
-                if response.status_code != 308:raise ArchiveError('drive_failed')
-                if response.headers.get('Range'):offset=int(response.headers['Range'].rsplit('-',1)[1])+1
-                break
-        else:raise ArchiveError('drive_failed')
-        with open(path,'rb') as handle:
-            handle.seek(offset)
-            while offset<size:
-                chunk=handle.read(min(CHUNK,size-offset))
-                if not chunk:raise ArchiveError('verification_failed')
-                end=offset+len(chunk)-1
-                with self.request('put',session,headers={**headers,'Content-Type':'application/x-7z-compressed','Content-Length':str(len(chunk)),'Content-Range':f'bytes {offset}-{end}/{size}'},
-                                  data=chunk,timeout=(10,120),allow_redirects=False) as response:
+        with requests.Session() as transport:
+            transport.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+            headers={'Authorization':'Bearer '+self.token}
+            session=resume.get('uploadSession') if resume.get('uploadSha256')==sha else None
+            saved_session=bool(session)
+            offset=0
+            for probe in range(2):
+                if not session:session=self.start_upload(path,folder,job_id,sha,size)
+                session=self.session_url(session)
+                with self.request('put',session,transport=transport,headers={**headers,'Content-Length':'0','Content-Range':'bytes */'+str(size)},data=b'',timeout=(10,30),allow_redirects=False) as response:
                     if response.status_code in (200,201):
                         file_id=response.json()['id'];self.checkpoint({'uploadedFile':file_id,'uploadCardId':card_id,'uploadSha256':sha,'uploadBytes':size,'uploadFolder':folder})
                         return self.readback(self.metadata(file_id),path.parent,card_id,variant,index,sha)
-                    if response.status_code!=308:raise ArchiveError('drive_failed')
-                    acknowledged=int(response.headers.get('Range','bytes=0-'+str(end)).rsplit('-',1)[1])+1
-                    if acknowledged!=end+1:raise ArchiveError('drive_failed')
-                    offset=acknowledged
-        raise ArchiveError('drive_failed')
+                    if response.status_code==404 and saved_session and probe==0:
+                        # Google expires resumable sessions. Recheck the exact original
+                        # write before replacing one; unknown/ambiguous outcomes stop.
+                        query="'%s' in parents and trashed=false and appProperties has { key='toyoJob' and value='%s' } and appProperties has { key='toyoSha256' and value='%s' }" % (folder,job_id,sha)
+                        found=self.json('files',q=query,pageSize=2,fields='files(id),nextPageToken',supportsAllDrives='true',includeItemsFromAllDrives='true')
+                        files=found.get('files',[])
+                        if len(files)>1 or found.get('nextPageToken'):raise ArchiveError('verification_failed')
+                        if files:
+                            file=self.metadata(files[0]['id']);properties=file.get('appProperties',{})
+                            if (folder not in file.get('parents',[]) or properties.get('toyoJob')!=job_id
+                                    or properties.get('toyoSha256')!=sha or int(file.get('size',0))!=size
+                                    or file.get('trashed') or file.get('capabilities',{}).get('canDownload') is not True):
+                                raise ArchiveError('verification_failed')
+                            self.checkpoint({'uploadedFile':file['id'],'uploadCardId':card_id,'uploadSha256':sha,'uploadBytes':size,'uploadFolder':folder})
+                            return self.readback(file,path.parent,card_id,variant,index,sha)
+                        print(json.dumps({'event':'archive.drive_session_expired','completed_matches':0,'replacement_limit':1}))
+                        session=None
+                        continue
+                    if response.status_code != 308:raise ArchiveError('drive_failed')
+                    if response.headers.get('Range'):offset=int(response.headers['Range'].rsplit('-',1)[1])+1
+                    break
+            else:raise ArchiveError('drive_failed')
+            with open(path,'rb') as handle:
+                handle.seek(offset)
+                while offset<size:
+                    chunk=handle.read(min(CHUNK,size-offset))
+                    if not chunk:raise ArchiveError('verification_failed')
+                    end=offset+len(chunk)-1
+                    with self.request('put',session,transport=transport,headers={**headers,'Content-Type':'application/x-7z-compressed','Content-Length':str(len(chunk)),'Content-Range':f'bytes {offset}-{end}/{size}'},
+                                      data=chunk,timeout=(10,120),allow_redirects=False) as response:
+                        if response.status_code in (200,201):
+                            file_id=response.json()['id'];self.checkpoint({'uploadedFile':file_id,'uploadCardId':card_id,'uploadSha256':sha,'uploadBytes':size,'uploadFolder':folder})
+                            return self.readback(self.metadata(file_id),path.parent,card_id,variant,index,sha)
+                        if response.status_code!=308:raise ArchiveError('drive_failed')
+                        acknowledged=int(response.headers.get('Range','bytes=0-'+str(end)).rsplit('-',1)[1])+1
+                        if acknowledged!=end+1:raise ArchiveError('drive_failed')
+                        offset=acknowledged
+            raise ArchiveError('drive_failed')
 
     def start_upload(self,path,folder,job_id,sha,size):
         quota=self.json('about',fields='storageQuota').get('storageQuota',{})
