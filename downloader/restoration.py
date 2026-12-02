@@ -160,7 +160,8 @@ def mapped_path(root, name):
     return path
 
 
-def verify_map(root, manifest=None):
+def verify_map(root, manifest=None, *, verified_files=None):
+    """Validate associations using file facts from a completed manifest check when available."""
     path = root / MAP_NAME
     if not path.exists():
         return None  # Historical archives remain readable.
@@ -228,7 +229,11 @@ def verify_map(root, manifest=None):
                 continue
             name = entry['path']
             if name not in checked_files:
-                checked_files[name] = file_entry(root, mapped_path(root, name))
+                member = mapped_path(root, name)
+                if verified_files is None:
+                    checked_files[name] = file_entry(root, member)
+                else:
+                    checked_files[name] = {'path': name, **verified_files[name]}
             expected = {'bytes': entry['bytes'], 'sha256': entry['sha256']}
             if checked_files[name] != {'path': name, **expected}:
                 raise ValueError('checksum')

@@ -112,11 +112,18 @@ def verify_manifest(folder, required=False):
         files=json.loads(manifest.read_text())['files']
         actual={str(p.relative_to(folder)) for p in folder.rglob('*') if p.is_file() and p!=manifest}
         if set(files)!=actual:raise ArchiveError('verification_failed')
+        verified_files = {}
         for name,entry in files.items():
             if name.startswith('/') or '..' in PurePosixPath(name).parts or '\\' in name:raise ArchiveError('unsafe_archive')
             path=folder/name
-            if path.stat().st_size!=entry['bytes'] or digest(path)!=entry['sha256']:raise ArchiveError('verification_failed')
-        verify_map(folder, files)
+            size = path.stat().st_size
+            if size != entry['bytes']:
+                raise ArchiveError('verification_failed')
+            sha256 = digest(path)
+            if sha256 != entry['sha256']:
+                raise ArchiveError('verification_failed')
+            verified_files[name] = {'bytes': size, 'sha256': sha256}
+        return verify_map(folder, files, verified_files=verified_files)
     except ArchiveError:raise
     except Exception:raise ArchiveError('verification_failed') from None
 
@@ -142,8 +149,11 @@ def sanitize_archive(source,work,*,fast_large=False):
     safe_extract(source,expanded)
     roots=list({p.parent for name in ('card.txt','card.json') for p in expanded.rglob(name)})
     if len(roots)!=1:raise ArchiveError('identity_conflict')
-    root=roots[0];verify_manifest(root)
-    previous_map=verify_map(root)
+    root = roots[0]
+    if (root / 'manifest.json').exists():
+        previous_map = verify_manifest(root, required=True)
+    else:
+        previous_map = verify_map(root)
     fields=text_fields(root/'card.txt')
     card={};raw=None;raw_source=None
     for path in sorted(root.glob('*.json')):

@@ -153,13 +153,58 @@ class RestorationTests(unittest.TestCase):
             files={p.relative_to(folder).as_posix():{'bytes':p.stat().st_size,'sha256':restoration.checksum(p)}
                    for p in folder.rglob('*') if p.is_file() and p.name!='manifest.json'}
             (folder/'manifest.json').write_text(json.dumps({'files':files}))
-            source=root/'renamed[abc12].7z'
-            with py7zr.SevenZipFile(source,'w') as handle:handle.writeall(folder,'Interactive')
-            work=root/'import';work.mkdir();result=archive_inspector.sanitize_archive(source,work)
-            unpacked=root/'mapped-result';unpacked.mkdir();archive_inspector.safe_extract(result['path'],unpacked)
-            again=restoration.verify_map(unpacked/'Interactive')
-            # Retagging each file at the same original position must reproduce its hash.
-            self.assertEqual([e['sha256'] for e in again['audio']],[e['sha256'] for e in mapping['audio']])
+            for has_manifest in (True, False):
+                with self.subTest(has_manifest=has_manifest):
+                    if not has_manifest:
+                        (folder/'manifest.json').unlink()
+                    source = root/f'renamed-{has_manifest}[abc12].7z'
+                    with py7zr.SevenZipFile(source, 'w') as handle:
+                        handle.writeall(folder, 'Interactive')
+                    work = root/f'import-{has_manifest}'
+                    work.mkdir()
+                    with patch.object(archive_inspector, 'verify_map', wraps=restoration.verify_map) as verify:
+                        result = archive_inspector.sanitize_archive(source, work)
+                    extracted_source = work/'expanded'/'Interactive'
+                    self.assertEqual(sum(call.args[0] == extracted_source for call in verify.call_args_list), 1)
+                    unpacked = root/f'mapped-result-{has_manifest}'
+                    unpacked.mkdir()
+                    archive_inspector.safe_extract(result['path'], unpacked)
+                    again = restoration.verify_map(unpacked/'Interactive')
+                    # Retagging each file at the same original position must reproduce its hash.
+                    self.assertEqual([e['sha256'] for e in again['audio']], [e['sha256'] for e in mapping['audio']])
+
+    def test_manifest_hashes_members_once_and_checks_map_against_actual_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            _, folder, _, _ = self.build(Path(temporary))
+            manifest_path = folder/'manifest.json'
+            map_path = folder/restoration.MAP_NAME
+            manifest = json.loads(manifest_path.read_text())
+            mapping = json.loads(map_path.read_text())
+            with (
+                patch.object(archive_inspector, 'digest', wraps=archive_inspector.digest) as hashed,
+                patch.object(restoration, 'checksum', wraps=restoration.checksum) as map_checksum,
+            ):
+                self.assertEqual(archive_inspector.verify_manifest(folder, required=True), mapping)
+            self.assertCountEqual([call.args[0] for call in hashed.call_args_list], [folder/name for name in manifest['files']])
+            map_checksum.assert_not_called()
+
+            member_name = mapping['audio'][0]['path']
+            member = folder/member_name
+            original = member.read_bytes()
+            member.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with self.assertRaises(ArchiveError) as corrupted:
+                archive_inspector.verify_manifest(folder, required=True)
+            self.assertEqual(corrupted.exception.code, 'verification_failed')
+            member.write_bytes(original)
+
+            mapping['audio'][0]['sha256'] = '0'*64
+            map_path.write_text(json.dumps(mapping))
+            entry = restoration.file_entry(folder, map_path)
+            manifest['files'][entry['path']] = {'bytes': entry['bytes'], 'sha256': entry['sha256']}
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaises(ArchiveError) as mismatched_map:
+                archive_inspector.verify_manifest(folder, required=True)
+            self.assertEqual(mismatched_map.exception.code, 'verification_failed')
 
     def test_missing_and_duplicate_keys_are_not_regenerated(self):
         card=self.card()
