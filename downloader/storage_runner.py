@@ -167,6 +167,51 @@ def handover(client,source,work):
     client.call('complete',{})
 
 
+def backfill_interactive(client, source, work):
+    from interactive_backfill import run_repack
+
+    obj = source['object']
+    checkpoint = source['checkpoint']
+    folder = source['folder']
+    drive = Drive(
+        source['runtimeToken'], lambda value: client.call('checkpoint', value),
+        refresh=lambda: client.call('source')['runtimeToken'],
+    )
+    filename = obj['filename']
+    if Path(filename).name != filename or '\\' in filename or not filename.lower().endswith('.7z'):
+        raise ArchiveError('unsafe_archive')
+    original = work / filename
+    metadata = drive.download(
+        obj['drive_file_id'], original, maximum=obj['bytes'],
+        expected_version=obj['drive_version'], expected_sha256=obj['sha256'],
+    )
+    if folder not in metadata.get('parents', []) or digest(original) != obj['sha256']:
+        raise ArchiveError('verification_failed')
+    client.stage = 'inspecting'
+    mode = source['mode']
+    finding = run_repack(original, work / 'first', obj['card_id'], mode, source.get('snapshot'))
+    snapshot_sha = finding.pop('snapshotSha', None)
+    if snapshot_sha:
+        snapshot = client.call('interactive-snapshot', {'sha': snapshot_sha}).get('snapshot')
+        if snapshot:
+            finding = run_repack(original, work / 'pinned', obj['card_id'], mode, snapshot)
+            finding.pop('snapshotSha', None)
+    archive = finding.pop('archive', None)
+    if mode == 'inspect':
+        client.call('interactive-result', {'finding': finding})
+        return
+    if not archive:
+        raise ArchiveError('verification_failed')
+    new_file = Path(archive).with_name(filename)
+    if Path(archive) != new_file:
+        Path(archive).rename(new_file)
+    index = json.loads(obj['index_json'])
+    index['tracks'] = finding['tracks']
+    client.stage = 'uploading'
+    receipt = drive.upload(new_file, folder, os.environ['TOYO_ARCHIVE_JOB'], obj['card_id'], obj['variant'], index, checkpoint)
+    client.call('interactive-result', {'finding': finding, 'receipt': receipt})
+
+
 def run_one():
     client=None
     try:
@@ -176,6 +221,7 @@ def run_one():
             source=client.call('source');work=Path(directory)
             if source['kind']=='inventory':inventory(client,source)
             elif source['kind'] in ('inspect','import'):seed(client,source,work)
+            elif source['kind']=='interactive-backfill':backfill_interactive(client,source,work)
             elif source['kind']=='delivery':deliver(client,source,work)
             elif source['kind']=='handover':handover(client,source,work)
             else:raise ArchiveError('processing_failed')
