@@ -11,7 +11,7 @@ from archive_errors import ArchiveError
 from archive_inspector import AUDIO, MAX_EXPANDED, inspection_limits, safe_extract, text_fields, verify_generated_archive, verify_manifest
 from archive_safety import create_verified_archive, safe_filename
 from privacy import register_sensitive_values, scrub_json
-from restoration import (AUDIO_SUFFIXES, MAP_NAME, file_entry, image_info, mapped_path, new_map, retained_pointer,
+from restoration import (AUDIO_SUFFIXES, MAP_NAME, checksum, file_entry, image_info, mapped_path, new_map, retained_pointer,
                          track_positions, verify_map, write_map)
 
 PLAYLIST = 'playlist.json'
@@ -172,6 +172,10 @@ def repack(source, work, card_id, *, snapshot=None, apply=False):
                 (pin.get('fingerprint'), pin.get('id')) == (snapshot.get('fingerprint'), snapshot.get('id'))
                 if pin_name == 'playlist-version.json' else pin.get('sha256') == snapshot.get('sha256')
             )
+            if pin is None and snapshot.get('fingerprint') and snapshot.get('archiveSha256'):
+                # A stored edition can independently bind its snapshot to the
+                # precise verified archive when the archive predates pin files.
+                pinned = checksum(source) == snapshot['archiveSha256']
             if has_rules(candidate) and pinned:
                 matching = associations if embedded and same_track_positions(embedded, candidate) else None
                 if not playlist_tracks(embedded):

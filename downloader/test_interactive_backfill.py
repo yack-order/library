@@ -80,6 +80,16 @@ class InteractiveBackfillTest(unittest.TestCase):
         verified = run_repack(original,self.root / 'matched','abc12','apply',{'sha256':SHA,'card':self.card})
         self.assertEqual(verified['evidence'],'pinned_snapshot')
 
+    def test_uses_checksum_verified_object_binding_when_no_pin_file_exists(self):
+        original = self.archive(None)
+        bound = {'id':'edition','fingerprint':SHA,'card':self.card,
+                 'archiveSha256':hashlib.sha256(original.read_bytes()).hexdigest()}
+        result = run_repack(original,self.root / 'edition','abc12','inspect',bound)
+        self.assertEqual(result,{'outcome':'repairable','tracks':2,'evidence':'pinned_snapshot'})
+        bound['archiveSha256']='b'*64
+        result = run_repack(original,self.root / 'changed','abc12','inspect',bound)
+        self.assertEqual(result,{'outcome':'missing_logic'})
+
     def test_holds_ambiguous_audio_and_unsupported_members(self):
         original = self.archive(self.card,ambiguous=True)
         result = run_repack(original,self.root / 'ambiguous','abc12','apply',None)
