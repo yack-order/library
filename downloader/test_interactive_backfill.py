@@ -34,10 +34,12 @@ class InteractiveBackfillTest(unittest.TestCase):
             ]},
         }
 
-    def archive(self, card, *, pin=None, ambiguous=False, extra=None):
+    def archive(self, card, *, pin=None, ambiguous=False, extra=None, metadata="", tracks_text=None):
         original = self.root / 'legacy.7z'
         with zipfile.ZipFile(original, 'w') as archive:
-            archive.writestr('Interactive/card.txt', 'CardID:: abc12\n')
+            archive.writestr('Interactive/card.txt', 'CardID:: abc12\n' + metadata)
+            if tracks_text is not None:
+                archive.writestr('Interactive/tracks.txt', tracks_text)
             if card is not None:
                 archive.writestr('Interactive/card.json', json.dumps({'card': card}))
             if pin:
@@ -89,6 +91,54 @@ class InteractiveBackfillTest(unittest.TestCase):
         bound['archiveSha256']='b'*64
         result = run_repack(original,self.root / 'changed','abc12','inspect',bound)
         self.assertEqual(result,{'outcome':'missing_logic'})
+
+    def test_reviewed_revision_requires_exact_archive_identity_and_track_order(self):
+        card = copy.deepcopy(self.card)
+        card['content']['version'] = 1
+        card['createdAt'] = '2025-06-01T12:00:00.000Z'
+        card['updatedAt'] = '2025-06-02T12:00:00.000Z'
+        metadata = (
+            f"Version:: 1\nCreatedAt:: {card['createdAt']}\nUpdatedAt:: {card['updatedAt']}\n"
+        )
+        timings = (
+            'TrackNumber:: 01\nTitle:: Introduction\nDuration:: 8.25\n\n'
+            'TrackNumber:: 02\nTitle:: The End\nDuration:: 5.75\n'
+        )
+        original = self.archive(None, metadata=metadata, tracks_text=timings)
+        snapshot = {'sha256': SHA, 'card': card, 'reviewedRevision': True}
+        snapshot['archiveSha256'] = hashlib.sha256(original.read_bytes()).hexdigest()
+        preview = run_repack(original, self.root / 'review', 'abc12', 'inspect', snapshot)
+        self.assertEqual(preview, {'outcome':'repairable','tracks':2,'evidence':'reviewed_revision'})
+
+        applied = run_repack(original, self.root / 'repaired', 'abc12', 'apply', snapshot)
+        output = self.root / 'verified-revision'
+        output.mkdir()
+        safe_extract(applied['archive'], output)
+        folder = output / 'Interactive'
+        pin = json.loads((folder / 'source-snapshot.json').read_bytes())
+        self.assertEqual(pin, {'sha256': SHA, 'sourceUpdatedAt': card['updatedAt'], 'trackCount': 2})
+        mapping = verify_manifest(folder, required=True)
+        clean = json.loads((folder / 'playlist.json').read_bytes())
+        self.assertEqual(behavior(clean), behavior(card))
+        self.assertNotIn('private-account-token', json.dumps(clean))
+        self.assertEqual([row['trackKey'] for row in mapping['audio']], ['first', 'second'])
+        self.assertEqual([(folder / row['path']).read_bytes() for row in mapping['audio']],
+                         [b'first audio', b'second audio'])
+
+        unbound = {**snapshot, 'archiveSha256': 'b' * 64}
+        result = run_repack(original, self.root / 'wrong-sha', 'abc12', 'inspect', unbound)
+        self.assertEqual(result, {'outcome':'missing_logic'})
+        wrong_source = {**snapshot, 'card': {**card, 'updatedAt': '2025-06-03T12:00:00.000Z'}}
+        result = run_repack(original, self.root / 'wrong-revision', 'abc12', 'inspect', wrong_source)
+        self.assertEqual(result, {'outcome':'missing_logic'})
+        for label, archive in [
+            ('wrong-duration', {'tracks_text': timings.replace('5.75', '8.25')}),
+            ('ambiguous-audio', {'ambiguous': True}),
+        ]:
+            original = self.archive(None, **({'metadata':metadata, 'tracks_text':timings} | archive))
+            snapshot['archiveSha256'] = hashlib.sha256(original.read_bytes()).hexdigest()
+            result = run_repack(original, self.root / label, 'abc12', 'inspect', snapshot)
+            self.assertEqual(result, {'outcome':'missing_logic'})
 
     def test_holds_ambiguous_audio_and_unsupported_members(self):
         original = self.archive(self.card,ambiguous=True)
