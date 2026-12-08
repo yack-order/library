@@ -157,6 +157,38 @@ def read_archive(source, work, card_id):
     return root, old_map, candidates[0] if candidates else (None, None)
 
 
+def reviewed_revision_audio(source, root, candidate, snapshot, audio):
+    sha = snapshot.get('sha256')
+    if not isinstance(sha, str) or not re.fullmatch(r'[a-f0-9]{64}', sha):
+        return None
+    if checksum(source) != snapshot.get('archiveSha256'):
+        return None
+    fields = text_fields(root / 'card.txt')
+    version = candidate['content'].get('version')
+    if type(version) not in (str, int) or fields.get('Version') != str(version):
+        return None
+    for field, key in [('CardID', 'cardId'), ('CreatedAt', 'createdAt'), ('UpdatedAt', 'updatedAt')]:
+        if not candidate.get(key) or fields.get(field) != candidate[key]:
+            return None
+    tracks = root / 'tracks.txt'
+    if not tracks.is_file() or tracks.stat().st_size > 4 * 1024**2:
+        return None
+    rows = re.findall(
+        r'(?m)^TrackNumber:: ([0-9]+)\r?\nTitle:: [^\r\n]+\r?\nDuration:: ([0-9]+(?:\.[0-9]+)?)\r?$',
+        tracks.read_text(encoding='utf-8-sig'),
+    )
+    playlist = playlist_tracks(candidate)
+    if len(rows) != len(playlist):
+        return None
+    for position, ((number, duration), track) in enumerate(zip(rows, playlist), 1):
+        expected = track.get('duration')
+        if int(number) != position or type(expected) not in (int, float):
+            return None
+        if not 0 <= abs(float(duration) - expected) <= 0.5:
+            return None
+    return resolved_audio(root, candidate, None, audio)
+
+
 def repack(source, work, card_id, *, snapshot=None, apply=False):
     root, old_map, (embedded_path, embedded) = read_archive(source, work, card_id)
     audio = sorted(path for path in root.rglob('*') if path.is_file() and path.suffix.lower() in AUDIO)
@@ -182,6 +214,12 @@ def repack(source, work, card_id, *, snapshot=None, apply=False):
                     matching = resolved_audio(root, candidate, None, audio)
                 if matching:
                     chosen, associations, evidence = candidate, matching, 'pinned_snapshot'
+            if (not has_rules(chosen) and snapshot.get('reviewedRevision') is True
+                    and not any((root / name).exists() for name in EVIDENCE)
+                    and not playlist_tracks(embedded) and has_rules(candidate)):
+                matching = reviewed_revision_audio(source, root, candidate, snapshot, audio)
+                if matching:
+                    chosen, associations, evidence = candidate, matching, 'reviewed_revision'
         if not has_rules(chosen):
             pin_file = root / 'source-snapshot.json'
             if pin_file.is_file():
@@ -257,6 +295,9 @@ def repack(source, work, card_id, *, snapshot=None, apply=False):
             if not isinstance(value, dict):
                 raise ArchiveError('verification_failed')
             (output / name).write_text(json.dumps(scrub_json({k: value[k] for k in fields if k in value}), indent=2), encoding='utf-8')
+    if evidence == 'reviewed_revision':
+        pin = {'sha256': snapshot['sha256'], 'sourceUpdatedAt': clean['updatedAt'], 'trackCount': len(audio)}
+        (output / 'source-snapshot.json').write_text(json.dumps(pin, indent=2), encoding='utf-8')
     title = str(clean.get('title') or '').splitlines()
     (output / 'card.txt').write_text(f'Title:: {" ".join(title)}\nCardID:: {card_id}\n', encoding='utf-8')
     write_map(output, mapping)
