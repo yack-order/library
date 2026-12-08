@@ -165,7 +165,7 @@ def reviewed_revision_audio(source, root, candidate, snapshot, audio):
         return None
     fields = text_fields(root / 'card.txt')
     version = candidate['content'].get('version')
-    if type(version) is not int or fields.get('Version') != str(version):
+    if type(version) not in (str, int) or fields.get('Version') != str(version):
         return None
     for field, key in [('CardID', 'cardId'), ('CreatedAt', 'createdAt'), ('UpdatedAt', 'updatedAt')]:
         if not candidate.get(key) or fields.get(field) != candidate[key]:

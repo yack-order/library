@@ -94,7 +94,7 @@ class InteractiveBackfillTest(unittest.TestCase):
 
     def test_reviewed_revision_requires_exact_archive_identity_and_track_order(self):
         card = copy.deepcopy(self.card)
-        card['content']['version'] = 1
+        card['content']['version'] = '1'
         card['createdAt'] = '2025-06-01T12:00:00.000Z'
         card['updatedAt'] = '2025-06-02T12:00:00.000Z'
         metadata = (
