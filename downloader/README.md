@@ -71,13 +71,49 @@ copy is unavailable for delivery. It does not imply deletion.
 No media, private source JSON, Google or Gofile locations, tokens, browser traces,
 screenshots, caches, job summaries or workflow artifacts are published. All media
 workspaces are temporary and removed on normal success/failure; GitHub destroys
-the disposable runner after cancellation. Public logs contain controlled status
-codes only. Offline tests use synthetic fixtures and mocked providers:
+the disposable runner after cancellation. Public logs contain only controlled
+status codes, fixed labels, counts and timings. Offline tests use synthetic
+fixtures and mocked providers:
 
 ```sh
 python -m unittest discover -s downloader -p 'test_*.py'
 ```
 
+### Successful storage jobs
+
+After the server accepts the result and temporary files are cleaned up,
+`storage_runner.py` logs one JSON event per successful job alongside
+`Storage job completed`. This example shows a delivery where the server set
+`restoreUnknown` and the worker restored the archive after an inconclusive check.
+
+```json
+{"event":"archive.delivery_completed","presence":"unknown","check_only":false,"resumed_receipt":false,"restored":true,"wall_seconds":25.4}
+```
+
+`presence` records the original Gofile page check (`present`, `missing` or
+`unknown`). It is `null` if there was no page to check or a saved upload
+receipt needed no page check. The example keeps `unknown` here even though
+the completion request sends `missing`.
+
+`restored` is true only when this attempt retrieved the verified Drive copy
+and completed a new Gofile upload. A job with `check_only` set to true can
+succeed with a missing file. Resuming an existing receipt sets
+`resumed_receipt` without counting the previous upload. Success alone does
+not prove a download works.
+
+Other storage jobs log `archive.storage_completed` with their job kind.
+Both events include `wall_seconds` from the start of the individual worker
+through cleanup, excluding workflow setup and other jobs in the batch.
+Neither includes identifiers, filenames, links, credentials or receipt data.
+
+To measure a recovery, match `archive.gofile_cold_storage` with the
+`archive.delivery_completed` event in the same job. Look for `restored: true`
+to confirm a fresh upload. The time between these events excludes the queue
+and the initial page checks. For a closer estimate of the user's wait, start
+at the first workflow dispatch and include any retries. The worker cannot
+see when the user clicked **Get link** or opened the download.
+
+### Storage batches and inspection
 
 Storage imports accept an optional bounded `job_ids` JSON array and `batch_id`
 from Toyo. A runner installs dependencies once and processes files sequentially

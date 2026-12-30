@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import threading
+from typing import NamedTuple
 import uuid
 
 from runner import ArchiveError, Client, digest, upload, verify_upload, report_unexpected_failure
@@ -101,6 +102,13 @@ def seed(client,source,work):
     client.call('inspection',{**inspection,'formatVersion':1,'receipt':receipt});client.call('complete',{})
 
 
+class DeliveryResult(NamedTuple):
+    presence: str | None
+    check_only: bool = False
+    resumed_receipt: bool = False
+    restored: bool = False
+
+
 def deliver(client,source,work):
     client.stage='checking'
     checkpoint=source['checkpoint'];object=source['object']
@@ -108,7 +116,8 @@ def deliver(client,source,work):
         presence=check_page(source['hot']['pageUrl'],object['filename']) if source.get('hot') else 'missing'
         client.call('page-result',{'presence':presence})
         if presence=='unknown':raise ArchiveError('page_unknown')
-        client.call('complete',{'presence':presence});return
+        client.call('complete',{'presence':presence})
+        return DeliveryResult(presence if source.get('hot') else None, check_only=True)
     if checkpoint.get('hotReceipt'):
         receipt=verify_upload(checkpoint['hotReceipt'])
         if receipt['verification']=='provider-metadata':
@@ -116,15 +125,18 @@ def deliver(client,source,work):
             client.call('page-result',{'presence':presence})
             if presence!='present':raise ArchiveError('page_unknown' if presence=='unknown' else 'verification_failed')
             client.call('complete',{'presence':'present'})
-        else:client.call('complete',{'presence':'missing'})
-        return
+            return DeliveryResult('present', resumed_receipt=True)
+        client.call('complete',{'presence':'missing'})
+        return DeliveryResult(None, resumed_receipt=True)
     if checkpoint.get('uploadStarted'):raise ArchiveError('upload_uncertain')
     presence=check_page(source['hot']['pageUrl'],object['filename']) if source.get('hot') else 'missing'
     client.call('page-result',{'presence':presence})
     # New servers explicitly permit cold restoration after an inconclusive hot
     # check. Preserve the observed result; older servers retain their policy.
     if presence=='unknown' and not source.get('restoreUnknown'):raise ArchiveError('page_unknown')
-    if presence=='present':client.call('complete',{'presence':'present'});return
+    if presence=='present':
+        client.call('complete',{'presence':'present'})
+        return DeliveryResult('present')
     client.stage='restoring'
     drive=Drive(source['runtimeToken'],refresh=lambda:client.call('source')['runtimeToken']);path=work/object['filename']
     if path.name!=object['filename']:raise ArchiveError('unsafe_archive')
@@ -134,6 +146,7 @@ def deliver(client,source,work):
     client.call('upload-intent',{});client.stage='uploading'
     upload(path,source['gofileToken'],on_uploaded=lambda receipt:client.call('hot-receipt',receipt))
     client.call('complete',{'presence':'missing'})
+    return DeliveryResult(presence if source.get('hot') else None, restored=True)
 
 
 def handover(client,source,work):
@@ -212,8 +225,30 @@ def backfill_interactive(client, source, work):
     client.call('interactive-result', {'finding': finding, 'receipt': receipt})
 
 
+def _log_success(kind, delivery, started):
+    # Only fixed labels and local outcomes. Never serialize a source or receipt.
+    if kind == 'delivery':
+        presence = delivery.presence
+        event = {
+            'event': 'archive.delivery_completed',
+            'presence': presence if presence in ('present', 'missing', 'unknown') else None,
+            'check_only': delivery.check_only,
+            'resumed_receipt': delivery.resumed_receipt,
+            # A successful fresh restore always includes a verified upload.
+            'restored': delivery.restored,
+        }
+    elif kind in ('inventory', 'inspect', 'import', 'interactive-backfill', 'handover'):
+        event = {'event': 'archive.storage_completed', 'kind': kind}
+    else:
+        return
+    event['wall_seconds'] = round(time.monotonic() - started, 3)
+    print(json.dumps(event), flush=True)
+
+
 def run_one():
     client=None
+    started = time.monotonic()
+    delivery = None
     try:
         client=StorageClient();claimed=client.call('claim');client.headers['X-Archive-Lease']=claimed['leaseToken']
         heartbeat=threading.Thread(target=client.heartbeats,daemon=True);heartbeat.start()
@@ -222,10 +257,9 @@ def run_one():
             if source['kind']=='inventory':inventory(client,source)
             elif source['kind'] in ('inspect','import'):seed(client,source,work)
             elif source['kind']=='interactive-backfill':backfill_interactive(client,source,work)
-            elif source['kind']=='delivery':deliver(client,source,work)
+            elif source['kind']=='delivery':delivery=deliver(client,source,work)
             elif source['kind']=='handover':handover(client,source,work)
             else:raise ArchiveError('processing_failed')
-        print('Storage job completed');return 0
     except Exception as error:
         code=error.code if isinstance(error,ArchiveError) else 'processing_failed'
         if not isinstance(error,ArchiveError):report_unexpected_failure(error,client.stage if client else 'other')
@@ -233,6 +267,14 @@ def run_one():
             try:client.call('fail',{'code':code})
             except Exception:pass
         print('Storage job failed: '+code);return 1
+    else:
+        # The server has accepted the job. A logging error must not escape.
+        try:
+            print('Storage job completed')
+            _log_success(source['kind'], delivery, started)
+        except Exception:
+            pass
+        return 0
     finally:
         if client:client.stopped.set()
 
